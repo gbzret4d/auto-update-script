@@ -53,6 +53,14 @@ restore_selinux_context() {
     fi
 }
 
+format_pids() {
+    local out
+    out="$(printf '%s' "$1" | tr -s '[:space:]' ' ')"
+    out="${out# }"
+    out="${out% }"
+    printf '%s' "$out"
+}
+
 retry_cmd() {
     local max_attempts="$1"
     local delay="$2"
@@ -278,44 +286,56 @@ detect_distro_family() {
     return 1
 }
 
-# --- Lock-Warteschleifen ---
+# --- Lock-Warteschleifen (ohne Fehlalarm auf unattended-upgrade-shutdown) ---
 wait_for_apt() {
     local waited=0
     local max_wait=180
 
     while true; do
-        local busy="false"
+        local reason=""
+        local raw_pids=""
+        local pids=""
 
         if has_systemd; then
-            if systemctl is-active --quiet apt-daily.service 2>/dev/null || \
-               systemctl is-active --quiet apt-daily-upgrade.service 2>/dev/null; then
-                busy="true"
+            if systemctl is-active --quiet apt-daily.service 2>/dev/null; then
+                reason="apt-daily.service"
+            elif systemctl is-active --quiet apt-daily-upgrade.service 2>/dev/null; then
+                reason="apt-daily-upgrade.service"
             fi
         fi
 
-        if [[ "$busy" == "false" ]] && command -v fuser >/dev/null 2>&1; then
-            if fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock \
-                     /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1; then
-                busy="true"
+        if [[ -z "$reason" ]] && command -v fuser >/dev/null 2>&1; then
+            raw_pids="$(fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock \
+                              /var/lib/apt/lists/lock /var/cache/apt/archives/lock 2>/dev/null || true)"
+            pids="$(format_pids "$raw_pids")"
+            if [[ -n "$pids" ]]; then
+                reason="Lock-Datei belegt durch PID ${pids}"
             fi
         fi
 
-        if [[ "$busy" == "false" ]] && command -v pgrep >/dev/null 2>&1; then
-            if pgrep -x '(apt|apt-get|dpkg|unattended-upgr|nala)' >/dev/null 2>&1; then
-                busy="true"
+        if [[ -z "$reason" ]] && command -v pgrep >/dev/null 2>&1; then
+            raw_pids="$(pgrep -x '(apt|apt-get|dpkg|nala)' 2>/dev/null || true)"
+            pids="$(format_pids "$raw_pids")"
+            if [[ -z "$pids" ]]; then
+                # Trifft nur echte unattended-upgrade-Läufe, niemals unattended-upgrade-shutdown
+                raw_pids="$(pgrep -f '(^|[[:space:]])(/usr/bin/)?[u]nattended-upgrade([[:space:]]|$)' 2>/dev/null || true)"
+                pids="$(format_pids "$raw_pids")"
+            fi
+            if [[ -n "$pids" ]]; then
+                reason="laufender Paketmanager-Prozess (PID ${pids})"
             fi
         fi
 
-        if [[ "$busy" == "false" ]]; then
+        if [[ -z "$reason" ]]; then
             break
         fi
 
-        if (( waited == 0 )); then
-            log "APT/DPKG ist gerade gesperrt – warte auf laufenden Hintergrundprozess..."
-        fi
         if (( waited >= max_wait )); then
-            echo "Timeout: APT-Lock nach ${max_wait}s noch aktiv." >&2
+            echo "Timeout: APT-Lock nach ${max_wait}s noch aktiv (${reason})." >&2
             exit 1
+        fi
+        if (( waited == 0 || waited % 15 == 0 )); then
+            log "APT/DPKG ist gerade gesperrt (${reason}) – warte (${waited}/${max_wait}s)..."
         fi
         sleep 3
         waited=$((waited + 3))
@@ -327,37 +347,44 @@ wait_for_dnf() {
     local max_wait=180
 
     while true; do
-        local busy="false"
+        local reason=""
+        local raw_pids=""
+        local pids=""
 
         if has_systemd; then
-            if systemctl is-active --quiet dnf-automatic.service 2>/dev/null || \
-               systemctl is-active --quiet dnf5-automatic.service 2>/dev/null; then
-                busy="true"
+            if systemctl is-active --quiet dnf-automatic.service 2>/dev/null; then
+                reason="dnf-automatic.service"
+            elif systemctl is-active --quiet dnf5-automatic.service 2>/dev/null; then
+                reason="dnf5-automatic.service"
             fi
         fi
 
-        if [[ "$busy" == "false" ]] && command -v fuser >/dev/null 2>&1; then
-            if fuser /var/lib/rpm/.rpm.lock /var/cache/dnf/metadata_lock.pid >/dev/null 2>&1; then
-                busy="true"
+        if [[ -z "$reason" ]] && command -v fuser >/dev/null 2>&1; then
+            raw_pids="$(fuser /var/lib/rpm/.rpm.lock /var/cache/dnf/metadata_lock.pid 2>/dev/null || true)"
+            pids="$(format_pids "$raw_pids")"
+            if [[ -n "$pids" ]]; then
+                reason="Lock-Datei belegt durch PID ${pids}"
             fi
         fi
 
-        if [[ "$busy" == "false" ]] && command -v pgrep >/dev/null 2>&1; then
-            if pgrep -x '(dnf|dnf-3|dnf5|yum|rpm)' >/dev/null 2>&1; then
-                busy="true"
+        if [[ -z "$reason" ]] && command -v pgrep >/dev/null 2>&1; then
+            raw_pids="$(pgrep -x '(dnf|dnf-3|dnf5|dnf-automatic|yum|rpm)' 2>/dev/null || true)"
+            pids="$(format_pids "$raw_pids")"
+            if [[ -n "$pids" ]]; then
+                reason="laufender Paketmanager-Prozess (PID ${pids})"
             fi
         fi
 
-        if [[ "$busy" == "false" ]]; then
+        if [[ -z "$reason" ]]; then
             break
         fi
 
-        if (( waited == 0 )); then
-            log "DNF/RPM ist gerade gesperrt – warte auf laufenden Hintergrundprozess..."
-        fi
         if (( waited >= max_wait )); then
-            echo "Timeout: DNF/RPM-Lock nach ${max_wait}s noch aktiv." >&2
+            echo "Timeout: DNF/RPM-Lock nach ${max_wait}s noch aktiv (${reason})." >&2
             exit 1
+        fi
+        if (( waited == 0 || waited % 15 == 0 )); then
+            log "DNF/RPM ist gerade gesperrt (${reason}) – warte (${waited}/${max_wait}s)..."
         fi
         sleep 3
         waited=$((waited + 3))
