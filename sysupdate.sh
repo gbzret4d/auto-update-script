@@ -1,26 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Vollständigen PATH sicherstellen (z. B. bei minimalem Debian oder 'su' ohne '-')
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+
 # ==============================================================================
 # sysupdate.sh - Universelles, idempotentes Linux-Update- & Wartungsskript
-# Unterstützt: Ubuntu, Debian, AlmaLinux, Rocky Linux, RHEL, Fedora
-#
-# Funktionen:
-#   - Automatische Distro-Erkennung (/etc/os-release)
-#   - Optionales Ubuntu Pro Attach (überspringt, falls bereits aktiv)
-#   - APT/DNF Lock-Warteschleife (verhindert Abbrüche durch Hintergrund-Updates)
-#   - Einrichtung automatischer Sicherheitsupdates (unattended-upgrades / dnf-automatic)
-#   - Dauerhafte systemd-journald-Limits + Bereinigung alter Logs
-#   - Sichere Docker-Log-Rotation in /etc/docker/daemon.json (erhält bestehende Keys)
+# Unterstützt: Ubuntu, Debian, AlmaLinux, Rocky Linux, RHEL, CentOS, Oracle, Fedora
 # ==============================================================================
 
 # --- Standard-Konfiguration (per Env-Variable oder CLI-Flag überschreibbar) ---
 UBUNTU_PRO_TOKEN="${UBUNTU_PRO_TOKEN:-}"
 AUTO_REBOOT="${AUTO_REBOOT:-false}"                           # true = Server, false = Desktop
-REBOOT_TIME="${REBOOT_TIME:-04:00}"                           # Neustart-Uhrzeit (Ubuntu/Debian)
+REBOOT_TIME="${REBOOT_TIME:-04:00}"                           # HH:MM oder "now" (Ubuntu/Debian)
 
 JOURNAL_MAX_USE="${JOURNAL_MAX_USE:-50M}"                     # Dauerhaftes Journal-Limit
-JOURNAL_MAX_FILE="${JOURNAL_MAX_FILE:-10M}"                   # Max. Größe je Journal-Datei
+JOURNAL_MAX_FILE="${JOURNAL_MAX_FILE:-}"                      # Leer = systemd-Automatik (1/8 von MaxUse)
 JOURNAL_RETENTION="${JOURNAL_RETENTION:-7day}"                # Max. Aufbewahrungsdauer
 JOURNAL_VACUUM_TIME="${JOURNAL_VACUUM_TIME:-7d}"              # Sofortige Bereinigung (Alter)
 JOURNAL_VACUUM_SIZE="${JOURNAL_VACUUM_SIZE:-50M}"             # Sofortige Bereinigung (Größe)
@@ -42,17 +37,32 @@ log() {
     printf '\n==> %s\n' "$1"
 }
 
+warn() {
+    printf '\n==> WARNUNG: %s\n' "$1" >&2
+}
+
+has_systemd() {
+    command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]
+}
+
+restore_selinux_context() {
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon "$1" 2>/dev/null || true
+    fi
+}
+
 usage() {
     cat <<'EOF'
 Verwendung:
   sysupdate.sh [OPTIONEN]
   curl -fsSL <RAW-URL> | sudo bash -s -- [OPTIONEN]
 
-Optionen:
+Optionen (akzeptiert '--flag wert' und '--flag=wert'):
   --pro-token <TOKEN>        Ubuntu-Pro-Token für 'pro attach' (nur Ubuntu)
   --auto-reboot              Automatischen Neustart nach Kernel-Updates aktivieren
-  --reboot-time <HH:MM>      Neustart-Uhrzeit für Ubuntu/Debian (Standard: 04:00)
+  --reboot-time <HH:MM|now>  Neustart-Uhrzeit für Ubuntu/Debian (Standard: 04:00)
   --journal-max <GRÖSSE>     Dauerhaftes Journal-Limit (Standard: 50M)
+  --journal-max-file <GRÖSSE> Max. Größe je Journal-Datei (Standard: systemd-Automatik)
   --journal-retention <ZEIT> Aufbewahrungsdauer für Journal (Standard: 7day)
   --vacuum-time <ZEIT>       Sofortiges journalctl --vacuum-time (Standard: 7d)
   --vacuum-size <GRÖSSE>     Sofortiges journalctl --vacuum-size (Standard: 50M)
@@ -65,37 +75,50 @@ EOF
 }
 
 parse_args() {
+    local opt has_eq eq_val val shift_n
     while (( $# > 0 )); do
-        case "$1" in
-            --pro-token)
-                [[ $# -ge 2 ]] || { echo "Fehlender Wert für $1" >&2; exit 1; }
-                UBUNTU_PRO_TOKEN="$2"; shift 2 ;;
+        opt="$1"
+        has_eq=false
+        eq_val=""
+        if [[ "$opt" == --*=* ]]; then
+            eq_val="${opt#*=}"
+            opt="${opt%%=*}"
+            has_eq=true
+        fi
+
+        case "$opt" in
+            --pro-token|--reboot-time|--journal-max|--journal-max-file|--journal-retention|--vacuum-time|--vacuum-size|--docker-max-size|--docker-max-file)
+                if [[ "$has_eq" == "true" ]]; then
+                    val="$eq_val"
+                    shift_n=1
+                elif (( $# >= 2 )); then
+                    val="$2"
+                    shift_n=2
+                else
+                    echo "Fehlender Wert für ${opt}" >&2
+                    exit 1
+                fi
+                case "$opt" in
+                    --pro-token)         UBUNTU_PRO_TOKEN="$val" ;;
+                    --reboot-time)       REBOOT_TIME="$val" ;;
+                    --journal-max)       JOURNAL_MAX_USE="$val" ;;
+                    --journal-max-file)  JOURNAL_MAX_FILE="$val" ;;
+                    --journal-retention) JOURNAL_RETENTION="$val" ;;
+                    --vacuum-time)       JOURNAL_VACUUM_TIME="$val" ;;
+                    --vacuum-size)       JOURNAL_VACUUM_SIZE="$val" ;;
+                    --docker-max-size)   DOCKER_LOG_MAX_SIZE="$val" ;;
+                    --docker-max-file)   DOCKER_LOG_MAX_FILE="$val" ;;
+                esac
+                shift "$shift_n"
+                ;;
             --auto-reboot)
+                [[ "$has_eq" == "false" ]] || { echo "${opt} akzeptiert keinen Wert." >&2; exit 1; }
                 AUTO_REBOOT="true"; shift ;;
-            --reboot-time)
-                [[ $# -ge 2 ]] || { echo "Fehlender Wert für $1" >&2; exit 1; }
-                REBOOT_TIME="$2"; shift 2 ;;
-            --journal-max)
-                [[ $# -ge 2 ]] || { echo "Fehlender Wert für $1" >&2; exit 1; }
-                JOURNAL_MAX_USE="$2"; shift 2 ;;
-            --journal-retention)
-                [[ $# -ge 2 ]] || { echo "Fehlender Wert für $1" >&2; exit 1; }
-                JOURNAL_RETENTION="$2"; shift 2 ;;
-            --vacuum-time)
-                [[ $# -ge 2 ]] || { echo "Fehlender Wert für $1" >&2; exit 1; }
-                JOURNAL_VACUUM_TIME="$2"; shift 2 ;;
-            --vacuum-size)
-                [[ $# -ge 2 ]] || { echo "Fehlender Wert für $1" >&2; exit 1; }
-                JOURNAL_VACUUM_SIZE="$2"; shift 2 ;;
-            --docker-max-size)
-                [[ $# -ge 2 ]] || { echo "Fehlender Wert für $1" >&2; exit 1; }
-                DOCKER_LOG_MAX_SIZE="$2"; shift 2 ;;
-            --docker-max-file)
-                [[ $# -ge 2 ]] || { echo "Fehlender Wert für $1" >&2; exit 1; }
-                DOCKER_LOG_MAX_FILE="$2"; shift 2 ;;
             --no-docker-log)
+                [[ "$has_eq" == "false" ]] || { echo "${opt} akzeptiert keinen Wert." >&2; exit 1; }
                 DOCKER_LOG_ROTATE="false"; shift ;;
             --no-docker-restart)
+                [[ "$has_eq" == "false" ]] || { echo "${opt} akzeptiert keinen Wert." >&2; exit 1; }
                 DOCKER_RESTART_ON_CHANGE="false"; shift ;;
             -h|--help)
                 usage; exit 0 ;;
@@ -115,16 +138,38 @@ validate_bool() {
     fi
 }
 
+validate_inputs() {
+    validate_bool "AUTO_REBOOT" "$AUTO_REBOOT"
+    validate_bool "DOCKER_LOG_ROTATE" "$DOCKER_LOG_ROTATE"
+    validate_bool "DOCKER_RESTART_ON_CHANGE" "$DOCKER_RESTART_ON_CHANGE"
+
+    if [[ ! "$REBOOT_TIME" =~ ^(([01][0-9]|2[0-3]):[0-5][0-9]|now)$ ]]; then
+        echo "Ungültige REBOOT_TIME: '${REBOOT_TIME}' (erlaubt: HH:MM oder now)" >&2
+        exit 1
+    fi
+    if [[ ! "$DOCKER_LOG_MAX_SIZE" =~ ^[1-9][0-9]*[kmgKMG]?$ ]]; then
+        echo "Ungültige DOCKER_LOG_MAX_SIZE: '${DOCKER_LOG_MAX_SIZE}' (z. B. 10m)" >&2
+        exit 1
+    fi
+    if [[ ! "$DOCKER_LOG_MAX_FILE" =~ ^[1-9][0-9]*$ ]]; then
+        echo "Ungültige DOCKER_LOG_MAX_FILE: '${DOCKER_LOG_MAX_FILE}' (positive Ganzzahl)" >&2
+        exit 1
+    fi
+    for var_name in JOURNAL_MAX_USE JOURNAL_RETENTION JOURNAL_VACUUM_TIME JOURNAL_VACUUM_SIZE; do
+        if [[ -z "${!var_name}" || "${!var_name}" =~ [[:space:]] ]]; then
+            echo "Ungültiger Wert für ${var_name}: '${!var_name}'" >&2
+            exit 1
+        fi
+    done
+}
+
 parse_args "$@"
+validate_inputs
 
 if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
     echo "Bitte als root oder mit sudo ausführen." >&2
     exit 1
 fi
-
-validate_bool "AUTO_REBOOT" "$AUTO_REBOOT"
-validate_bool "DOCKER_LOG_ROTATE" "$DOCKER_LOG_ROTATE"
-validate_bool "DOCKER_RESTART_ON_CHANGE" "$DOCKER_RESTART_ON_CHANGE"
 
 if [[ ! -r /etc/os-release ]]; then
     echo "Fehler: /etc/os-release nicht gefunden." >&2
@@ -142,7 +187,7 @@ wait_for_apt() {
     while true; do
         local busy=false
 
-        if command -v systemctl >/dev/null 2>&1; then
+        if has_systemd; then
             if systemctl is-active --quiet apt-daily.service 2>/dev/null || \
                systemctl is-active --quiet apt-daily-upgrade.service 2>/dev/null; then
                 busy=true
@@ -154,8 +199,10 @@ wait_for_apt() {
                      /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1; then
                 busy=true
             fi
-        elif pgrep -x 'apt|apt-get|dpkg|unattended-upgr' >/dev/null 2>&1; then
-            busy=true
+        elif command -v pgrep >/dev/null 2>&1; then
+            if pgrep -x '(apt|apt-get|dpkg|unattended-upgr|nala)' >/dev/null 2>&1; then
+                busy=true
+            fi
         fi
 
         $busy || break
@@ -176,15 +223,33 @@ wait_for_dnf() {
     local waited=0
     local max_wait=180
 
-    command -v systemctl >/dev/null 2>&1 || return 0
+    while true; do
+        local busy=false
 
-    while systemctl is-active --quiet dnf-automatic.service 2>/dev/null || \
-          systemctl is-active --quiet dnf5-automatic.service 2>/dev/null; do
+        if has_systemd; then
+            if systemctl is-active --quiet dnf-automatic.service 2>/dev/null || \
+               systemctl is-active --quiet dnf5-automatic.service 2>/dev/null; then
+                busy=true
+            fi
+        fi
+
+        if command -v fuser >/dev/null 2>&1; then
+            if fuser /var/lib/rpm/.rpm.lock /var/cache/dnf/metadata_lock.pid >/dev/null 2>&1; then
+                busy=true
+            fi
+        elif command -v pgrep >/dev/null 2>&1; then
+            if pgrep -x '(dnf|dnf5|yum|rpm)' >/dev/null 2>&1; then
+                busy=true
+            fi
+        fi
+
+        $busy || break
+
         if (( waited == 0 )); then
-            log "DNF-Automatic läuft gerade – warte auf Abschluss..."
+            log "DNF/RPM ist gerade gesperrt – warte auf laufenden Hintergrundprozess..."
         fi
         if (( waited >= max_wait )); then
-            echo "Timeout: DNF-Automatic nach ${max_wait}s noch aktiv." >&2
+            echo "Timeout: DNF/RPM-Lock nach ${max_wait}s noch aktiv." >&2
             exit 1
         fi
         sleep 3
@@ -192,35 +257,77 @@ wait_for_dnf() {
     done
 }
 
+# --- Hilfsfunktionen für APT ---
+apt_pkg_installed() {
+    local status
+    status="$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true)"
+    [[ "$status" == "install ok installed" ]]
+}
+
+apt_pkg_available() {
+    local policy
+    policy="$(apt-cache policy "$1" 2>/dev/null || true)"
+    [[ "$policy" =~ Candidate:[[:space:]]+([^[:space:]]+) ]] && [[ "${BASH_REMATCH[1]}" != "(none)" ]]
+}
+
 # --- Ubuntu / Debian ---
 setup_debian_ubuntu() {
     export DEBIAN_FRONTEND=noninteractive
-    local apt_opts=(-o DPkg::Lock::Timeout=120)
+    export NEEDRESTART_MODE=a
+    export UCF_FORCE_CONFOLD=1
+
+    local apt_opts=(
+        -o DPkg::Lock::Timeout=120
+        -o Dpkg::Options::=--force-confdef
+        -o Dpkg::Options::=--force-confold
+    )
 
     if [[ "${ID:-}" == "ubuntu" && -n "$UBUNTU_PRO_TOKEN" ]]; then
         if command -v pro >/dev/null 2>&1; then
-            if pro status --format json 2>/dev/null | grep -q '"attached": *true'; then
+            local pro_json
+            pro_json="$(pro status --format json 2>/dev/null || true)"
+            if [[ "$pro_json" =~ \"attached\":[[:space:]]*true ]]; then
                 log "Ubuntu Pro ist bereits verknüpft."
             else
                 log "Verknüpfe Ubuntu Pro..."
-                pro attach "$UBUNTU_PRO_TOKEN"
+                if ! pro attach "$UBUNTU_PRO_TOKEN" </dev/null; then
+                    warn "'pro attach' fehlgeschlagen (z. B. Token-Limit oder Non-LTS) – fahre mit regulärem Update fort."
+                fi
             fi
         else
             log "Hinweis: 'pro'-CLI nicht gefunden – Ubuntu Pro wird übersprungen."
         fi
     fi
 
-    log "Aktualisiere Paketlisten & Basis-Pakete..."
+    log "Aktualisiere Paketlisten & prüfe Paketstatus..."
     wait_for_apt
-    apt-get "${apt_opts[@]}" update
 
-    local base_pkgs=(unattended-upgrades)
-    [[ "${ID:-}" == "ubuntu" ]] && base_pkgs+=(update-notifier-common)
-    apt-get "${apt_opts[@]}" install -y "${base_pkgs[@]}"
+    if [[ -n "$(dpkg --audit 2>/dev/null || true)" ]]; then
+        log "Unvollständige Paketkonfiguration erkannt – führe 'dpkg --configure -a' aus..."
+        dpkg --configure -a --force-confdef --force-confold </dev/null
+    fi
 
-    # Optionale Pakete (auf älteren Releases teils nicht in den Standardquellen)
-    apt-get "${apt_opts[@]}" install -y nala 2>/dev/null || true
-    apt-get "${apt_opts[@]}" install -y fastfetch 2>/dev/null || true
+    apt-get "${apt_opts[@]}" update </dev/null
+
+    local pkgs_to_install=()
+    local required_pkgs=(unattended-upgrades)
+    [[ "${ID:-}" == "ubuntu" ]] && required_pkgs+=(update-notifier-common)
+
+    local pkg
+    for pkg in "${required_pkgs[@]}"; do
+        apt_pkg_installed "$pkg" || pkgs_to_install+=("$pkg")
+    done
+
+    for pkg in nala fastfetch; do
+        if ! apt_pkg_installed "$pkg" && apt_pkg_available "$pkg"; then
+            pkgs_to_install+=("$pkg")
+        fi
+    done
+
+    if (( ${#pkgs_to_install[@]} > 0 )); then
+        log "Installiere fehlende Basis-/Komfort-Pakete: ${pkgs_to_install[*]}"
+        apt-get "${apt_opts[@]}" install -y "${pkgs_to_install[@]}" </dev/null
+    fi
 
     log "Schreibe Konfiguration für unattended-upgrades..."
     cat <<'EOF' > /etc/apt/apt.conf.d/20auto-upgrades
@@ -230,7 +337,7 @@ APT::Periodic::AutocleanInterval "7";
 APT::Periodic::Unattended-Upgrade "1";
 EOF
 
-    cat <<EOF > /etc/apt/apt.conf.d/52unattended-upgrades-local
+    cat <<EOF> /etc/apt/apt.conf.d/52unattended-upgrades-local
 Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
 Unattended-Upgrade::Remove-Unused-Dependencies "true";
 Unattended-Upgrade::Automatic-Reboot "${AUTO_REBOOT}";
@@ -241,95 +348,129 @@ EOF
     log "Führe System-Upgrade & Bereinigung aus..."
     wait_for_apt
     if command -v nala >/dev/null 2>&1; then
-        nala full-upgrade -y
-        nala autopurge -y
-        nala clean
+        local nala_upgrade_cmd="upgrade"
+        if nala full-upgrade --help </dev/null >/dev/null 2>&1; then
+            nala_upgrade_cmd="full-upgrade"
+        fi
+
+        local nala_help
+        nala_help="$(nala "$nala_upgrade_cmd" --help </dev/null 2>&1 || true)"
+        local nala_opts=(-y)
+        if [[ "$nala_help" == *"--no-update"* ]]; then
+            nala_opts+=(--no-update)
+        fi
+
+        nala "$nala_upgrade_cmd" "${nala_opts[@]}" </dev/null
+
+        if nala autopurge --help </dev/null >/dev/null 2>&1; then
+            nala autopurge -y </dev/null
+        else
+            apt-get "${apt_opts[@]}" autopurge -y </dev/null
+        fi
+        nala clean </dev/null
     else
-        apt-get "${apt_opts[@]}" full-upgrade -y
-        apt-get "${apt_opts[@]}" autopurge -y
-        apt-get clean
+        apt-get "${apt_opts[@]}" full-upgrade -y </dev/null
+        apt-get "${apt_opts[@]}" autopurge -y </dev/null
+        apt-get clean </dev/null
     fi
 
     # Timer erst NACH dem eigenen Upgrade aktivieren (verhindert Lock-Kollisionen)
     log "Aktiviere Timer für automatische Sicherheitsupdates..."
-    if command -v systemctl >/dev/null 2>&1; then
+    if has_systemd; then
         systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
     fi
 }
 
-# --- AlmaLinux / Rocky Linux / RHEL / Fedora ---
-configure_dnf4_automatic() {
-    local reboot_mode="$1"
-
-    sed -i -E \
-        -e 's/^#?[[:space:]]*upgrade_type[[:space:]]*=.*/upgrade_type = security/' \
-        -e 's/^#?[[:space:]]*apply_updates[[:space:]]*=.*/apply_updates = yes/' \
-        /etc/dnf/automatic.conf
-
-    if grep -qE '^#?[[:space:]]*reboot[[:space:]]*=' /etc/dnf/automatic.conf; then
-        sed -i -E "s/^#?[[:space:]]*reboot[[:space:]]*=.*/reboot = ${reboot_mode}/" /etc/dnf/automatic.conf
-    fi
-
-    if command -v systemctl >/dev/null 2>&1; then
-        systemctl enable --now dnf-automatic.timer
-    fi
+# --- Hilfsfunktionen für DNF ---
+is_dnf5() {
+    local ver
+    ver="$(dnf --version 2>/dev/null || true)"
+    [[ "$ver" == *"dnf5"* ]]
 }
 
-setup_rhel_clone() {
+update_dnf_automatic_conf() {
+    local cfg="$1"
+    local reboot_mode="$2"
+    local force_reboot_key="$3"
+
+    if ! grep -qE '^\[commands\]' "$cfg"; then
+        printf '\n[commands]\n' >> "$cfg"
+    fi
+
+    if grep -qE '^[#;]?[[:space:]]*upgrade_type[[:space:]]*=' "$cfg"; then
+        sed -i -E 's/^[#;]?[[:space:]]*upgrade_type[[:space:]]*=.*/upgrade_type = security/' "$cfg"
+    else
+        sed -i -E '/^\[commands\]/a upgrade_type = security' "$cfg"
+    fi
+
+    if grep -qE '^[#;]?[[:space:]]*apply_updates[[:space:]]*=' "$cfg"; then
+        sed -i -E 's/^[#;]?[[:space:]]*apply_updates[[:space:]]*=.*/apply_updates = yes/' "$cfg"
+    else
+        sed -i -E '/^\[commands\]/a apply_updates = yes' "$cfg"
+    fi
+
+    if grep -qE '^[#;]?[[:space:]]*reboot[[:space:]]*=' "$cfg"; then
+        sed -i -E "s/^[#;]?[[:space:]]*reboot[[:space:]]*=.*/reboot = ${reboot_mode}/" "$cfg"
+    elif [[ "$force_reboot_key" == "true" ]]; then
+        sed -i -E "/^\[commands\]/a reboot = ${reboot_mode}" "$cfg"
+    fi
+
+    restore_selinux_context "$cfg"
+}
+
+# --- AlmaLinux / Rocky Linux / RHEL / CentOS / Oracle Linux / Fedora ---
+setup_dnf_distro() {
     local reboot_mode="never"
     [[ "$AUTO_REBOOT" == "true" ]] && reboot_mode="when-needed"
 
+    local dnf5_mode="false"
+    is_dnf5 && dnf5_mode="true"
+
     wait_for_dnf
-    log "Installiere EPEL, dnf-automatic & fastfetch..."
-    dnf install -y epel-release 2>/dev/null || true
-    dnf install -y dnf-automatic
-    dnf install -y fastfetch 2>/dev/null || true
+
+    if [[ "${ID:-}" != "fedora" ]]; then
+        log "Installiere EPEL (falls verfügbar)..."
+        dnf install -y epel-release </dev/null 2>/dev/null || true
+    fi
+
+    if [[ "$dnf5_mode" == "true" ]]; then
+        log "DNF 5 erkannt – installiere dnf5-plugin-automatic & fastfetch..."
+        dnf install -y dnf5-plugin-automatic </dev/null
+    else
+        log "DNF 4 erkannt – installiere dnf-automatic & fastfetch..."
+        dnf install -y dnf-automatic </dev/null
+    fi
+    dnf install -y fastfetch </dev/null 2>/dev/null || true
 
     log "Führe System-Upgrade & Bereinigung aus..."
-    dnf upgrade -y
-    dnf autoremove -y
-    dnf clean all
+    dnf upgrade -y </dev/null
+    dnf autoremove -y </dev/null
+    dnf clean all </dev/null
 
-    log "Konfiguriere automatische Sicherheitsupdates (dnf-automatic)..."
-    configure_dnf4_automatic "$reboot_mode"
-}
-
-setup_fedora() {
-    local reboot_mode="never"
-    [[ "$AUTO_REBOOT" == "true" ]] && reboot_mode="when-needed"
-
-    wait_for_dnf
-    if command -v dnf5 >/dev/null 2>&1 && [[ "$(readlink -f "$(command -v dnf)")" == *dnf5 ]]; then
-        log "Fedora mit DNF 5 erkannt – installiere Pakete & führe Upgrade aus..."
-        dnf install -y dnf5-plugin-automatic
-        dnf install -y fastfetch 2>/dev/null || true
-
-        dnf upgrade -y
-        dnf autoremove -y
-        dnf clean all
-
+    local cfg="/etc/dnf/automatic.conf"
+    if [[ "$dnf5_mode" == "true" ]]; then
         log "Konfiguriere automatische Sicherheitsupdates (dnf5-automatic)..."
-        mkdir -p /etc/dnf/automatic.conf.d
-        cat <<EOF > /etc/dnf/automatic.conf.d/99-local.conf
+        mkdir -p /etc/dnf
+        if [[ ! -f "$cfg" ]]; then
+            cat <<EOF> "$cfg"
 [commands]
 upgrade_type = security
 apply_updates = yes
 reboot = ${reboot_mode}
 EOF
-        if command -v systemctl >/dev/null 2>&1; then
-            systemctl enable --now dnf5-automatic.timer
+            restore_selinux_context "$cfg"
+        else
+            update_dnf_automatic_conf "$cfg" "$reboot_mode" "true"
         fi
+        has_systemd && systemctl enable --now dnf5-automatic.timer
     else
-        log "Fedora mit DNF 4 erkannt – installiere Pakete & führe Upgrade aus..."
-        dnf install -y dnf-automatic
-        dnf install -y fastfetch 2>/dev/null || true
-
-        dnf upgrade -y
-        dnf autoremove -y
-        dnf clean all
-
         log "Konfiguriere automatische Sicherheitsupdates (dnf-automatic)..."
-        configure_dnf4_automatic "$reboot_mode"
+        if [[ -f "$cfg" ]]; then
+            update_dnf_automatic_conf "$cfg" "$reboot_mode" "false"
+        else
+            warn "${cfg} nicht gefunden – dnf-automatic konnte nicht konfiguriert werden."
+        fi
+        has_systemd && systemctl enable --now dnf-automatic.timer
     fi
 }
 
@@ -343,33 +484,37 @@ configure_journald() {
     tmp="$(mktemp)"
     TMP_FILES+=("$tmp")
 
-    cat <<EOF > "$tmp"
+    cat <<EOF> "$tmp"
 [Journal]
 SystemMaxUse=${JOURNAL_MAX_USE}
-SystemMaxFileSize=${JOURNAL_MAX_FILE}
 MaxRetentionSec=${JOURNAL_RETENTION}
 RuntimeMaxUse=${JOURNAL_MAX_USE}
 EOF
+    if [[ -n "$JOURNAL_MAX_FILE" ]]; then
+        printf 'SystemMaxFileSize=%s\n' "$JOURNAL_MAX_FILE" >> "$tmp"
+    fi
 
     mkdir -p "$cfg_dir"
     if [[ ! -f "$cfg" ]] || ! cmp -s "$cfg" "$tmp"; then
         log "Setze dauerhafte systemd-journald-Limits (${JOURNAL_MAX_USE} / ${JOURNAL_RETENTION})..."
         install -m 0644 "$tmp" "$cfg"
-        if command -v systemctl >/dev/null 2>&1; then
+        restore_selinux_context "$cfg"
+        if has_systemd; then
             systemctl restart systemd-journald
         fi
     else
         log "systemd-journald-Limits sind bereits aktuell."
     fi
 
-    log "Bereinige archivierte Journal-Logs..."
-    journalctl --vacuum-time="$JOURNAL_VACUUM_TIME" --vacuum-size="$JOURNAL_VACUUM_SIZE"
+    log "Bereinige Journal-Logs (${JOURNAL_VACUUM_TIME} / ${JOURNAL_VACUUM_SIZE})..."
+    journalctl --rotate </dev/null >/dev/null 2>&1 || true
+    journalctl --vacuum-time="$JOURNAL_VACUUM_TIME" --vacuum-size="$JOURNAL_VACUUM_SIZE" </dev/null
 }
 
 # --- Docker-Log-Rotation in /etc/docker/daemon.json ---
 configure_docker_logging() {
     [[ "$DOCKER_LOG_ROTATE" == "true" ]] || return 0
-    command -v docker >/dev/null 2>&1 || return 0
+    command -v dockerd >/dev/null 2>&1 || return 0
 
     local cfg="/etc/docker/daemon.json"
     local tmp
@@ -378,8 +523,8 @@ configure_docker_logging() {
 
     mkdir -p /etc/docker
 
-    if [[ ! -s "$cfg" ]]; then
-        cat <<EOF > "$tmp"
+    if [[ ! -f "$cfg" ]] || [[ -z "$(tr -d '[:space:]' < "$cfg")" ]]; then
+        cat <<EOF> "$tmp"
 {
   "log-driver": "json-file",
   "log-opts": {
@@ -389,17 +534,21 @@ configure_docker_logging() {
 }
 EOF
     elif command -v python3 >/dev/null 2>&1; then
-        python3 - "$cfg" "$tmp" "$DOCKER_LOG_MAX_SIZE" "$DOCKER_LOG_MAX_FILE" <<'PY'
+        local py_rc=0
+        python3 - "$cfg" "$tmp" "$DOCKER_LOG_MAX_SIZE" "$DOCKER_LOG_MAX_FILE" <<'PY' || py_rc=$?
 import json
 import shutil
 import sys
 
 cfg_path, tmp_path, max_size, max_file = sys.argv[1:5]
-with open(cfg_path, "r", encoding="utf-8") as f:
-    data = json.load(f)
+try:
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+except (json.JSONDecodeError, OSError):
+    sys.exit(42)
 
 if not isinstance(data, dict):
-    raise SystemExit(f"{cfg_path} enthält kein gültiges JSON-Objekt.")
+    sys.exit(42)
 
 driver = data.get("log-driver", "json-file")
 if driver != "json-file":
@@ -432,7 +581,17 @@ if changed:
 else:
     shutil.copyfile(cfg_path, tmp_path)
 PY
+        if (( py_rc == 42 )); then
+            warn "${cfg} enthält kein gültiges JSON-Objekt – Docker-Log-Rotation wird übersprungen."
+            return 0
+        elif (( py_rc != 0 )); then
+            return "$py_rc"
+        fi
     elif command -v jq >/dev/null 2>&1; then
+        if ! jq -e 'type == "object"' "$cfg" >/dev/null 2>&1; then
+            warn "${cfg} enthält kein gültiges JSON-Objekt – Docker-Log-Rotation wird übersprungen."
+            return 0
+        fi
         if jq -e --arg sz "$DOCKER_LOG_MAX_SIZE" --arg mf "$DOCKER_LOG_MAX_FILE" '
             (.["log-driver"] // "json-file") != "json-file" or
             (.["log-driver"] == "json-file" and .["log-opts"]["max-size"] == $sz and .["log-opts"]["max-file"] == $mf)
@@ -447,7 +606,7 @@ PY
             ' "$cfg" > "$tmp"
         fi
     else
-        log "Hinweis: Weder python3 noch jq installiert – bestehende ${cfg} wird übersprungen."
+        warn "Weder python3 noch jq installiert – bestehende ${cfg} wird übersprungen."
         return 0
     fi
 
@@ -455,8 +614,9 @@ PY
         log "Konfiguriere Docker-Log-Rotation (${DOCKER_LOG_MAX_SIZE} x ${DOCKER_LOG_MAX_FILE}) in ${cfg}..."
         [[ -f "$cfg" ]] && cp -a "$cfg" "${cfg}.bak"
         install -m 0644 "$tmp" "$cfg"
+        restore_selinux_context "$cfg"
 
-        if [[ "$DOCKER_RESTART_ON_CHANGE" == "true" ]] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet docker; then
+        if [[ "$DOCKER_RESTART_ON_CHANGE" == "true" ]] && has_systemd && systemctl is-active --quiet docker; then
             log "Starte Docker-Daemon neu, um die neue Log-Rotation zu aktivieren..."
             systemctl restart docker
         else
@@ -470,9 +630,20 @@ PY
 # --- Reboot-Hinweis am Ende ---
 check_reboot_required() {
     if [[ -f /var/run/reboot-required ]]; then
-        log "Hinweis: Ein System-Neustart ist erforderlich (z. B. nach Kernel-Update)."
+        log "Hinweis: Ein System-Neustart ist erforderlich."
+        if [[ -r /var/run/reboot-required.pkgs ]]; then
+            sed 's/^/  - /' /var/run/reboot-required.pkgs
+        fi
+    elif command -v dnf >/dev/null 2>&1 && is_dnf5; then
+        local rc=0
+        dnf needs-restarting -r </dev/null >/dev/null 2>&1 || rc=$?
+        if (( rc == 1 )); then
+            log "Hinweis: Ein System-Neustart ist erforderlich (dnf5 needs-restarting)."
+        fi
     elif command -v needs-restarting >/dev/null 2>&1; then
-        if ! needs-restarting -r >/dev/null 2>&1; then
+        local rc=0
+        needs-restarting -r </dev/null >/dev/null 2>&1 || rc=$?
+        if (( rc == 1 )); then
             log "Hinweis: Ein System-Neustart ist erforderlich (needs-restarting)."
         fi
     fi
@@ -485,11 +656,8 @@ case "${ID:-}" in
     ubuntu|debian)
         setup_debian_ubuntu
         ;;
-    almalinux|rocky|rhel)
-        setup_rhel_clone
-        ;;
-    fedora)
-        setup_fedora
+    almalinux|rocky|rhel|centos|ol|fedora)
+        setup_dnf_distro
         ;;
     *)
         echo "Nicht unterstützte Distribution: ${PRETTY_NAME:-unbekannt} (ID=${ID:-leer})" >&2
