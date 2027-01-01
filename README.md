@@ -11,20 +11,20 @@ Universelles, idempotentes Bash-Skript zur automatisierten Systemwartung auf Lin
 
 ## Funktionen
 
-* **Paket-Updates & Bereinigung:** Vollständiges Upgrade (`nala` mit Fallback auf `apt-get` bzw. `dnf`), Entfernen ungenutzter Pakete/Kernel und Cache-Bereinigung.
+* **Paket-Updates & Bereinigung:** Vollständiges, speicherschonendes System-Upgrade direkt über `apt-get` (`full-upgrade`, `autoremove --purge`, `clean`) bzw. `dnf` (`upgrade`, `autoremove`, `clean all`). Optionale Komfort-Pakete (`fastfetch`, `nala`) werden getrennt von Pflicht-Paketen installiert, sodass Fehler bei optionalen Paketen das Upgrade nicht abbrechen.
 * **Automatische Sicherheitsupdates:** Richtet `unattended-upgrades` (APT) bzw. `dnf-automatic` / `dnf5-automatic` (DNF) ein und aktiviert die Timer erst nach dem laufenden Upgrade.
-* **Lock- & Fehler-Schutz:** `flock`-Prozesssperre, APT/DNF-Lock-Warteschleife mit Anzeige von PID/Dienst, Retry-Logik bei kurzzeitigen Mirror-Aussetzern sowie `set -Eeuo pipefail` mit Fehler-Tracing.
+* **Lock- & Fehler-Schutz:** `flock`-Prozesssperre mit sauberer Freigabe beim Beenden, APT-/DNF-Lock-Warteschleife mit Anzeige von PID/Dienst (ohne Fehlalarm auf `unattended-upgrade-shutdown` oder lesende `rpm`-Abfragen), Retry-Logik bei kurzzeitigen Mirror-Aussetzern sowie `set -Eeuo pipefail` mit Fehler-Tracing.
 * **Ubuntu Pro:** Verknüpft bei gesetztem `--pro-token` automatisch Ubuntu Pro (inkl. automatischer Nachinstallation von `ubuntu-pro-client` auf minimierten Images und Neuladen der ESM-Quellen).
-* **CrowdSec-Fix (Ubuntu 26.04):** Stellt bekannte 404-`resolute`-Einträge automatisch auf das `any`-Repository inkl. APT-Pinning um.
-* **Log-Begrenzung:** Setzt dauerhafte `systemd-journald`-Limits (`/etc/systemd/journald.conf.d/99-limits.conf`), bereinigt alte Journale und konfiguriert bei vorhandenem `dockerd` eine sichere `json-file`-Log-Rotation in `/etc/docker/daemon.json` (inkl. zeitgestempeltem Backup, ohne bestehende Schlüssel zu überschreiben).
-* **Reboot-Erkennung:** Prüft am Ende auf erforderliche Neustarts (`/var/run/reboot-required`, `needs-restarting` sowie Kernel-Versionsvergleich als Fallback).
+* **CrowdSec-Fix (Ubuntu 26.04):** Stellt bekannte 404-`resolute`-Einträge automatisch auf das `any`-Repository inkl. Backup unter `/var/backups/` und APT-Pinning (`/etc/apt/preferences.d/crowdsec`) um.
+* **Log-Begrenzung:** Setzt dauerhafte `systemd-journald`-Limits (`/etc/systemd/journald.conf.d/99-limits.conf`), bereinigt alte Journale fehlertolerant und konfiguriert bei vorhandenem `dockerd` eine sichere `json-file`-Log-Rotation in `/etc/docker/daemon.json` (inkl. zeitgestempeltem Backup, ohne bestehende Schlüssel oder fremde Log-Driver zu überschreiben; Snap-Docker wird übersprungen).
+* **Reboot-Erkennung:** Prüft am Ende auf erforderliche Neustarts (`/var/run/reboot-required`, `needs-restarting` sowie Kernel-Versionsvergleich über `/boot/vmlinuz*` bzw. `rpm` als Fallback).
 
 ## Schnellstart
 
 ### Standard-Lauf
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/gbzret4d/auto-update-script/main/sysupdate.sh | sudo bash
+curl -fsSL [https://raw.githubusercontent.com/gbzret4d/auto-update-script/main/sysupdate.sh](https://raw.githubusercontent.com/gbzret4d/auto-update-script/main/sysupdate.sh) | sudo bash
 ```
 
 *(Wenn du bereits als `root` eingeloggt bist, reicht `| bash` bzw. `| bash -s -- ...`.)*
@@ -32,14 +32,14 @@ curl -fsSL https://raw.githubusercontent.com/gbzret4d/auto-update-script/main/sy
 ### Server-Setup mit Ubuntu Pro, Auto-Reboot und knappen Journal-Limits
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/gbzret4d/auto-update-script/main/sysupdate.sh | \
+curl -fsSL [https://raw.githubusercontent.com/gbzret4d/auto-update-script/main/sysupdate.sh](https://raw.githubusercontent.com/gbzret4d/auto-update-script/main/sysupdate.sh) | \
   sudo bash -s -- --pro-token "DEIN_TOKEN" --auto-reboot --journal-max 20M --vacuum-time 1d --vacuum-size 1M
 ```
 
 ### Ohne Docker-Daemon-Neustart
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/gbzret4d/auto-update-script/main/sysupdate.sh | \
+curl -fsSL [https://raw.githubusercontent.com/gbzret4d/auto-update-script/main/sysupdate.sh](https://raw.githubusercontent.com/gbzret4d/auto-update-script/main/sysupdate.sh) | \
   sudo bash -s -- --no-docker-restart
 ```
 
@@ -47,10 +47,10 @@ curl -fsSL https://raw.githubusercontent.com/gbzret4d/auto-update-script/main/sy
 
 ```bash
 # Nur Syntax prüfen
-curl -fsSL "https://raw.githubusercontent.com/gbzret4d/auto-update-script/main/sysupdate.sh?$(date +%s)" | bash -n && echo "Syntax OK"
+curl -fsSL "[https://raw.githubusercontent.com/gbzret4d/auto-update-script/main/sysupdate.sh?$(date](https://raw.githubusercontent.com/gbzret4d/auto-update-script/main/sysupdate.sh?$(date) +%s)" | bash -n && echo "Syntax OK"
 
 # Hilfe anzeigen
-curl -fsSL "https://raw.githubusercontent.com/gbzret4d/auto-update-script/main/sysupdate.sh?$(date +%s)" | bash -s -- --help
+curl -fsSL "[https://raw.githubusercontent.com/gbzret4d/auto-update-script/main/sysupdate.sh?$(date](https://raw.githubusercontent.com/gbzret4d/auto-update-script/main/sysupdate.sh?$(date) +%s)" | bash -s -- --help
 ```
 
 ## Optionen & Umgebungsvariablen
@@ -72,3 +72,7 @@ Alle Optionen akzeptieren sowohl `--flag wert` als auch `--flag=wert` und übers
 | `--no-docker-log` | `DOCKER_LOG_ROTATE` | `true` | Docker-Log-Rotation überspringen |
 | `--no-docker-restart` | `DOCKER_RESTART_ON_CHANGE` | `true` | Docker nach Änderung an `daemon.json` nicht neu starten |
 | `-h`, `--help` | – | – | Hilfe anzeigen und beenden |
+
+## Hinweise
+
+* **Bestehende Docker-Container:** Neue Log-Limits aus `/etc/docker/daemon.json` gelten erst für neu erstellte Container. Laufende Container übernehmen sie beim nächsten Recreate (z. B. `docker compose up -d --force-recreate`).
