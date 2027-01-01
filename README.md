@@ -72,8 +72,3 @@ Alle Optionen akzeptieren sowohl `--flag wert` als auch `--flag=wert` und übers
 | `--no-docker-log` | `DOCKER_LOG_ROTATE` | `true` | Docker-Log-Rotation überspringen |
 | `--no-docker-restart` | `DOCKER_RESTART_ON_CHANGE` | `true` | Docker nach Änderung an `daemon.json` nicht neu starten |
 | `-h`, `--help` | – | – | Hilfe anzeigen und beenden |
-
-## Hinweise
-
-* **Ubuntu-Pro-Token:** Niemals fest ins Repository committen, sondern immer per `--pro-token` oder Umgebungsvariable übergeben.
-* **Bestehende Docker-Container:** Neue Log-Limits aus `/etc/docker/daemon.json` gelten erst für neu erstellte Container. Laufende Container übernehmen sie beim nächsten Recreate (z. B. `docker compose up -d --force-recreate`).
