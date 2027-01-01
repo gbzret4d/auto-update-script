@@ -27,9 +27,15 @@ DOCKER_LOG_MAX_FILE="${DOCKER_LOG_MAX_FILE:-3}"               # Anzahl rotierter
 DOCKER_RESTART_ON_CHANGE="${DOCKER_RESTART_ON_CHANGE:-true}"  # Docker nur bei Änderung neu starten
 
 TMP_FILES=()
+LOCK_ACQUIRED="false"
+
 cleanup() {
     if (( ${#TMP_FILES[@]} > 0 )); then
         rm -f "${TMP_FILES[@]}"
+    fi
+    if [[ "$LOCK_ACQUIRED" == "true" ]]; then
+        flock -u 9 2>/dev/null || true
+        exec 9>&- 2>/dev/null || true
     fi
 }
 trap cleanup EXIT
@@ -112,6 +118,7 @@ acquire_script_lock() {
         echo "Fehler: Eine andere Instanz von sysupdate.sh läuft bereits (${lock_file})." >&2
         exit 1
     fi
+    LOCK_ACQUIRED="true"
 }
 
 usage() {
@@ -521,7 +528,8 @@ setup_debian_ubuntu() {
 
     retry_cmd 3 5 apt-get "${apt_opts[@]}" update </dev/null
 
-    local pkgs_to_install=()
+    # 3. Pflicht-Pakete getrennt von optionalen Komfort-Paketen installieren
+    local required_to_install=()
     local required_pkgs=(unattended-upgrades)
     if [[ "${ID:-}" == "ubuntu" ]]; then
         required_pkgs+=(update-notifier-common)
@@ -530,33 +538,41 @@ setup_debian_ubuntu() {
     local pkg
     for pkg in "${required_pkgs[@]}"; do
         if ! apt_pkg_installed "$pkg"; then
-            pkgs_to_install+=("$pkg")
+            required_to_install+=("$pkg")
         fi
     done
 
     if [[ "$need_pro_install" == "true" ]]; then
         if apt_pkg_available ubuntu-pro-client; then
-            pkgs_to_install+=(ubuntu-pro-client)
+            required_to_install+=(ubuntu-pro-client)
         elif apt_pkg_available ubuntu-advantage-tools; then
-            pkgs_to_install+=(ubuntu-advantage-tools)
+            required_to_install+=(ubuntu-advantage-tools)
         else
             warn "Weder ubuntu-pro-client noch ubuntu-advantage-tools in den Quellen gefunden – Ubuntu Pro wird übersprungen."
             need_pro_install="false"
         fi
     fi
 
-    for pkg in nala fastfetch; do
+    if (( ${#required_to_install[@]} > 0 )); then
+        log "Installiere fehlende Basis-Pakete: ${required_to_install[*]}"
+        retry_cmd 3 5 apt-get "${apt_opts[@]}" install -y "${required_to_install[@]}" </dev/null
+    fi
+
+    local optional_to_install=()
+    for pkg in fastfetch nala; do
         if ! apt_pkg_installed "$pkg" && apt_pkg_available "$pkg"; then
-            pkgs_to_install+=("$pkg")
+            optional_to_install+=("$pkg")
         fi
     done
 
-    if (( ${#pkgs_to_install[@]} > 0 )); then
-        log "Installiere fehlende Pakete: ${pkgs_to_install[*]}"
-        retry_cmd 3 5 apt-get "${apt_opts[@]}" install -y "${pkgs_to_install[@]}" </dev/null
+    if (( ${#optional_to_install[@]} > 0 )); then
+        log "Installiere optionale Komfort-Pakete: ${optional_to_install[*]}"
+        if ! apt-get "${apt_opts[@]}" install -y "${optional_to_install[@]}" </dev/null; then
+            warn "Optionale Pakete (${optional_to_install[*]}) konnten nicht installiert werden – fahre mit System-Upgrade fort."
+        fi
     fi
 
-    # 3. Falls ubuntu-pro-client gerade nachinstalliert wurde: jetzt verknüpfen & ESM-Quellen laden
+    # 4. Falls ubuntu-pro-client gerade nachinstalliert wurde: jetzt verknüpfen & ESM-Quellen laden
     if [[ "$need_pro_install" == "true" ]]; then
         wait_for_apt
         pro_rc=0
@@ -588,50 +604,16 @@ EOF
         fi
     } > /etc/apt/apt.conf.d/52unattended-upgrades-local
 
-    log "Führe System-Upgrade & Bereinigung aus..."
+    # 5. System-Upgrade & Bereinigung direkt via apt-get (robust, speicherschonend, ohne Python-Overhead)
     wait_for_apt
-    if command -v nala >/dev/null 2>&1; then
-        local nala_upgrade_cmd="upgrade"
-        if LC_ALL=C NO_COLOR=1 nala full-upgrade --help </dev/null >/dev/null 2>&1; then
-            nala_upgrade_cmd="full-upgrade"
-        fi
+    log "Starte System-Upgrade (apt-get full-upgrade)..."
+    apt-get "${apt_opts[@]}" full-upgrade -y </dev/null
 
-        local nala_help
-        nala_help="$(LC_ALL=C NO_COLOR=1 COLUMNS=120 nala "$nala_upgrade_cmd" --help </dev/null 2>&1 || true)"
-        local nala_opts=(-y)
-        if [[ "$nala_help" == *"--no-update"* || "$nala_help" == *"--[no-]update"* ]]; then
-            nala_opts+=(--no-update)
-        fi
-        if [[ "$nala_help" == *"--option"* ]]; then
-            nala_opts+=(
-                --option "Acquire::Retries=3"
-                --option "DPkg::Lock::Timeout=120"
-                --option "Dpkg::Options::=--force-confdef"
-                --option "Dpkg::Options::=--force-confold"
-            )
-        fi
+    log "Bereinige nicht mehr benötigte Pakete (apt-get autoremove --purge)..."
+    apt-get "${apt_opts[@]}" autoremove --purge -y </dev/null
 
-        nala "$nala_upgrade_cmd" "${nala_opts[@]}" </dev/null
-
-        if LC_ALL=C NO_COLOR=1 nala autopurge --help </dev/null >/dev/null 2>&1; then
-            local nala_purge_help nala_purge_opts=(-y)
-            nala_purge_help="$(LC_ALL=C NO_COLOR=1 COLUMNS=120 nala autopurge --help </dev/null 2>&1 || true)"
-            if [[ "$nala_purge_help" == *"--no-update"* || "$nala_purge_help" == *"--[no-]update"* ]]; then
-                nala_purge_opts+=(--no-update)
-            fi
-            if [[ "$nala_purge_help" == *"--option"* ]]; then
-                nala_purge_opts+=(--option "DPkg::Lock::Timeout=120")
-            fi
-            nala autopurge "${nala_purge_opts[@]}" </dev/null
-        else
-            apt-get "${apt_opts[@]}" autoremove --purge -y </dev/null
-        fi
-        nala clean </dev/null
-    else
-        apt-get "${apt_opts[@]}" full-upgrade -y </dev/null
-        apt-get "${apt_opts[@]}" autoremove --purge -y </dev/null
-        apt-get clean </dev/null
-    fi
+    log "Leere Paket-Cache (apt-get clean)..."
+    apt-get "${apt_opts[@]}" clean </dev/null
 
     # Timer erst NACH dem eigenen Upgrade aktivieren (verhindert Lock-Kollisionen)
     log "Aktiviere Timer für automatische Sicherheitsupdates..."
@@ -717,8 +699,9 @@ setup_dnf_distro() {
     fi
     dnf install -y fastfetch </dev/null 2>/dev/null || true
 
-    log "Führe System-Upgrade & Bereinigung aus..."
+    log "Starte System-Upgrade (dnf upgrade)..."
     retry_cmd 3 5 dnf upgrade -y </dev/null
+    log "Bereinige Pakete & Cache (dnf autoremove / clean)..."
     dnf autoremove -y </dev/null
     dnf clean all </dev/null
 
@@ -787,7 +770,9 @@ EOF
 
     log "Bereinige Journal-Logs (${JOURNAL_VACUUM_TIME} / ${JOURNAL_VACUUM_SIZE})..."
     journalctl --rotate </dev/null >/dev/null 2>&1 || true
-    journalctl --vacuum-time="$JOURNAL_VACUUM_TIME" --vacuum-size="$JOURNAL_VACUUM_SIZE" </dev/null
+    if ! journalctl --vacuum-time="$JOURNAL_VACUUM_TIME" --vacuum-size="$JOURNAL_VACUUM_SIZE" </dev/null; then
+        warn "journalctl --vacuum fehlgeschlagen – fahre fort."
+    fi
 }
 
 # --- Docker-Log-Rotation in /etc/docker/daemon.json ---
@@ -928,7 +913,7 @@ PY
 
 # --- Reboot-Hinweis am Ende ---
 check_deb_kernel_reboot() {
-    local running_kernel link target latest_kernel
+    local running_kernel link target latest_kernel=""
     running_kernel="$(uname -r)"
 
     for link in /boot/vmlinuz /vmlinuz; do
@@ -936,13 +921,28 @@ check_deb_kernel_reboot() {
             target="$(readlink -f "$link" 2>/dev/null || true)"
             if [[ "$target" == */vmlinuz-* ]]; then
                 latest_kernel="${target##*/vmlinuz-}"
-                if [[ -n "$latest_kernel" && "$latest_kernel" != "$running_kernel" ]]; then
-                    log "Hinweis: Ein System-Neustart ist erforderlich (laufender Kernel: ${running_kernel}, neuester Kernel: ${latest_kernel})."
-                fi
-                return 0
+                break
             fi
         fi
     done
+
+    if [[ -z "$latest_kernel" ]]; then
+        local kfile kver
+        local versions=()
+        for kfile in /boot/vmlinuz-*; do
+            [[ -f "$kfile" ]] || continue
+            kver="${kfile##*/vmlinuz-}"
+            [[ "$kver" == *.old ]] && continue
+            versions+=("$kver")
+        done
+        if (( ${#versions[@]} > 0 )); then
+            latest_kernel="$(printf '%s\n' "${versions[@]}" | sort -V | tail -n 1 || true)"
+        fi
+    fi
+
+    if [[ -n "$latest_kernel" && "$latest_kernel" != "$running_kernel" ]]; then
+        log "Hinweis: Ein System-Neustart ist erforderlich (laufender Kernel: ${running_kernel}, neuester Kernel: ${latest_kernel})."
+    fi
 }
 
 check_rpm_kernel_reboot() {
