@@ -60,18 +60,16 @@ files_equal() {
 
     if command -v cmp >/dev/null 2>&1; then
         cmp -s "$f1" "$f2"
-        return $?
     elif command -v sha256sum >/dev/null 2>&1; then
         local h1 h2
         h1="$(sha256sum "$f1" | cut -d' ' -f1)"
         h2="$(sha256sum "$f2" | cut -d' ' -f1)"
         [[ -n "$h1" && "$h1" == "$h2" ]]
-        return $?
     elif command -v diff >/dev/null 2>&1; then
         diff -q "$f1" "$f2" >/dev/null 2>&1
-        return $?
+    else
+        return 1
     fi
-    return 1
 }
 
 format_pids() {
@@ -384,7 +382,8 @@ wait_for_dnf() {
         fi
 
         if [[ -z "$reason" ]] && command -v fuser >/dev/null 2>&1; then
-            raw_pids="$(fuser /var/lib/rpm/.rpm.lock /var/cache/dnf/metadata_lock.pid 2>/dev/null || true)"
+            raw_pids="$(fuser /var/lib/rpm/.rpm.lock /run/dnf/rpm.lock \
+                              /var/cache/dnf/metadata_lock.pid 2>/dev/null || true)"
             pids="$(format_pids "$raw_pids")"
             if [[ -n "$pids" ]]; then
                 reason="Lock-Datei belegt durch PID ${pids}"
@@ -489,29 +488,35 @@ setup_debian_ubuntu() {
     export UCF_FORCE_CONFOLD=1
 
     local apt_opts=(
+        -o Acquire::Retries=3
         -o DPkg::Lock::Timeout=120
         -o Dpkg::Options::=--force-confdef
         -o Dpkg::Options::=--force-confold
     )
 
-    local need_pro_install="false"
-    if [[ "${ID:-}" == "ubuntu" && -n "$UBUNTU_PRO_TOKEN" ]]; then
-        local pro_rc=0
-        try_attach_ubuntu_pro || pro_rc=$?
-        if (( pro_rc == 2 )); then
-            need_pro_install="true"
-            log "'pro'-CLI nicht gefunden – ubuntu-pro-client wird automatisch nachinstalliert."
-        fi
-    fi
-
+    # 1. Bekannte defekte Repos bereinigen und auf freie Locks warten (vor pro attach & apt)
     fix_known_broken_apt_repos
 
-    log "Aktualisiere Paketlisten & prüfe Paketstatus..."
+    log "Prüfe Paketstatus & aktualisiere Paketlisten..."
     wait_for_apt
 
     if [[ -n "$(LC_ALL=C dpkg --audit 2>/dev/null || true)" ]]; then
         log "Unvollständige Paketkonfiguration erkannt – führe 'dpkg --configure -a' aus..."
         dpkg --configure -a --force-confdef --force-confold </dev/null
+    fi
+
+    # 2. Ubuntu Pro verknüpfen (falls CLI schon vorhanden)
+    local need_pro_install="false"
+    local pro_rc=0
+    if [[ "${ID:-}" == "ubuntu" && -n "$UBUNTU_PRO_TOKEN" ]]; then
+        pro_rc=0
+        try_attach_ubuntu_pro || pro_rc=$?
+        if (( pro_rc == 2 )); then
+            need_pro_install="true"
+            log "'pro'-CLI nicht gefunden – ubuntu-pro-client wird automatisch nachinstalliert."
+        elif (( pro_rc == 3 )); then
+            wait_for_apt
+        fi
     fi
 
     retry_cmd 3 5 apt-get "${apt_opts[@]}" update </dev/null
@@ -551,8 +556,10 @@ setup_debian_ubuntu() {
         retry_cmd 3 5 apt-get "${apt_opts[@]}" install -y "${pkgs_to_install[@]}" </dev/null
     fi
 
+    # 3. Falls ubuntu-pro-client gerade nachinstalliert wurde: jetzt verknüpfen & ESM-Quellen laden
     if [[ "$need_pro_install" == "true" ]]; then
-        local pro_rc=0
+        wait_for_apt
+        pro_rc=0
         try_attach_ubuntu_pro || pro_rc=$?
         if (( pro_rc == 3 )); then
             log "Ubuntu Pro wurde verknüpft – aktualisiere Paketlisten für ESM-Quellen..."
@@ -597,9 +604,10 @@ EOF
         fi
         if [[ "$nala_help" == *"--option"* ]]; then
             nala_opts+=(
-                -o "DPkg::Lock::Timeout=120"
-                -o "Dpkg::Options::=--force-confdef"
-                -o "Dpkg::Options::=--force-confold"
+                --option "Acquire::Retries=3"
+                --option "DPkg::Lock::Timeout=120"
+                --option "Dpkg::Options::=--force-confdef"
+                --option "Dpkg::Options::=--force-confold"
             )
         fi
 
@@ -612,7 +620,7 @@ EOF
                 nala_purge_opts+=(--no-update)
             fi
             if [[ "$nala_purge_help" == *"--option"* ]]; then
-                nala_purge_opts+=(-o "DPkg::Lock::Timeout=120")
+                nala_purge_opts+=(--option "DPkg::Lock::Timeout=120")
             fi
             nala autopurge "${nala_purge_opts[@]}" </dev/null
         else
@@ -984,6 +992,8 @@ check_reboot_required() {
         needs-restarting -r </dev/null >/dev/null 2>&1 || rc=$?
         if (( rc == 1 )); then
             log "Hinweis: Ein System-Neustart ist erforderlich (needs-restarting)."
+        elif (( rc != 0 )); then
+            check_rpm_kernel_reboot
         fi
     else
         check_rpm_kernel_reboot
