@@ -19,8 +19,27 @@ jobs:
   shellcheck:
     runs-on: ubuntu-latest
     steps:
-      - name: Repository auschecken
-        uses: actions/checkout@v5
+      - name: Repository auschecken (SHA-1 & SHA-256 kompatibel)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ "${#GITHUB_SHA}" -eq 64 ]]; then
+            obj_fmt="sha256"
+          else
+            obj_fmt="sha1"
+          fi
+
+          git init --object-format="$obj_fmt" .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+
+          auth_header="Authorization: Basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.${GITHUB_SERVER_URL}/.extraheader=${auth_header}" \
+            fetch --no-tags --depth=1 origin "$GITHUB_SHA" || \
+          git -c "http.${GITHUB_SERVER_URL}/.extraheader=${auth_header}" \
+            fetch --no-tags --depth=1 origin "$GITHUB_REF"
+
+          git checkout --detach FETCH_HEAD
 
       - name: Auf Windows-Zeilenenden (CRLF) prüfen
         run: |
@@ -30,7 +49,7 @@ jobs:
               echo "::error file=${file}::CRLF-Zeilenenden gefunden – bitte auf LF umstellen."
               status=1
             fi
-          done < <(find . -type f -name '*.sh' -print0)
+          done < <(find . -path './.git' -prune -o -type f -name '*.sh' -print0)
           exit "$status"
 
       - name: Bash-Syntax prüfen (bash -n)
@@ -38,7 +57,7 @@ jobs:
           while IFS= read -r -d '' file; do
             echo "Prüfe Syntax: ${file}"
             bash -n "$file"
-          done < <(find . -type f -name '*.sh' -print0)
+          done < <(find . -path './.git' -prune -o -type f -name '*.sh' -print0)
 
       - name: ShellCheck ausführen
         run: |
@@ -46,4 +65,4 @@ jobs:
           while IFS= read -r -d '' file; do
             echo "Prüfe mit ShellCheck: ${file}"
             shellcheck -x -S warning "$file"
-          done < <(find . -type f -name '*.sh' -print0)
+          done < <(find . -path './.git' -prune -o -type f -name '*.sh' -print0)
