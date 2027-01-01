@@ -33,7 +33,7 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
-trap 'rc=$?; printf "\n[%s] ==> FEHLER (Exit %d) in Zeile %s: %s\n" "$(date "+%Y-%m-%d %H:%M:%S")" "$rc" "$LINENO" "$BASH_COMMAND" >&2' ERR
+trap 'rc=$?; printf "\n[%s] ==> FEHLER (Exit %d) in %s() Zeile %s: %s\n" "$(date "+%Y-%m-%d %H:%M:%S")" "$rc" "${FUNCNAME[0]:-main}" "$LINENO" "$BASH_COMMAND" >&2' ERR
 
 log() {
     printf '\n[%s] ==> %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1"
@@ -51,6 +51,27 @@ restore_selinux_context() {
     if command -v restorecon >/dev/null 2>&1; then
         restorecon "$1" 2>/dev/null || true
     fi
+}
+
+files_equal() {
+    local f1="$1"
+    local f2="$2"
+    [[ -f "$f1" && -f "$f2" ]] || return 1
+
+    if command -v cmp >/dev/null 2>&1; then
+        cmp -s "$f1" "$f2"
+        return $?
+    elif command -v sha256sum >/dev/null 2>&1; then
+        local h1 h2
+        h1="$(sha256sum "$f1" | cut -d' ' -f1)"
+        h2="$(sha256sum "$f2" | cut -d' ' -f1)"
+        [[ -n "$h1" && "$h1" == "$h2" ]]
+        return $?
+    elif command -v diff >/dev/null 2>&1; then
+        diff -q "$f1" "$f2" >/dev/null 2>&1
+        return $?
+    fi
+    return 1
 }
 
 format_pids() {
@@ -75,6 +96,7 @@ retry_cmd() {
             rc=$?
         fi
         if (( attempt >= max_attempts )); then
+            warn "Befehl nach ${max_attempts} Versuchen endgültig fehlgeschlagen (Exit ${rc}): $*"
             return "$rc"
         fi
         warn "Befehl fehlgeschlagen (Exit ${rc}, Versuch ${attempt}/${max_attempts}) – neuer Versuch in ${delay}s..."
@@ -101,7 +123,7 @@ Verwendung:
   curl -fsSL <RAW-URL> | sudo bash -s -- [OPTIONEN]
 
 Optionen (akzeptiert '--flag wert' und '--flag=wert'):
-  --pro-token <TOKEN>         Ubuntu-Pro-Token für 'pro attach' (nur Ubuntu)
+  --pro-token <TOKEN>         Ubuntu-Pro-Token für 'pro attach' (installiert ubuntu-pro-client bei Bedarf)
   --auto-reboot               Automatischen Neustart nach Kernel-Updates aktivieren
   --reboot-time <HH:MM|now>   Neustart-Uhrzeit für Ubuntu/Debian (Standard: 04:00)
   --journal-max <GRÖSSE>      Dauerhaftes Journal-Limit, z. B. 50M, 1G (Standard: 50M)
@@ -262,31 +284,33 @@ detect_distro_family() {
             ;;
     esac
 
-    local id_like_tokens=()
-    read -r -a id_like_tokens <<< "$id_like_lower"
+    if [[ -n "$id_like_lower" ]]; then
+        local id_like_tokens=()
+        read -r -a id_like_tokens <<< "$id_like_lower" || true
 
-    local token
-    for token in "${id_like_tokens[@]}"; do
-        case "$token" in
-            ubuntu|debian)
-                if command -v apt-get >/dev/null 2>&1; then
-                    echo "apt"
-                    return 0
-                fi
-                ;;
-            rhel|fedora|centos)
-                if command -v dnf >/dev/null 2>&1; then
-                    echo "dnf"
-                    return 0
-                fi
-                ;;
-        esac
-    done
+        local token
+        for token in "${id_like_tokens[@]}"; do
+            case "$token" in
+                ubuntu|debian)
+                    if command -v apt-get >/dev/null 2>&1; then
+                        echo "apt"
+                        return 0
+                    fi
+                    ;;
+                rhel|fedora|centos)
+                    if command -v dnf >/dev/null 2>&1; then
+                        echo "dnf"
+                        return 0
+                    fi
+                    ;;
+            esac
+        done
+    fi
 
     return 1
 }
 
-# --- Lock-Warteschleifen (ohne Fehlalarm auf unattended-upgrade-shutdown) ---
+# --- Lock-Warteschleifen (ohne Fehlalarm auf unattended-upgrade-shutdown / rpm-Abfragen) ---
 wait_for_apt() {
     local waited=0
     local max_wait=180
@@ -368,7 +392,8 @@ wait_for_dnf() {
         fi
 
         if [[ -z "$reason" ]] && command -v pgrep >/dev/null 2>&1; then
-            raw_pids="$(pgrep -x '(dnf|dnf-3|dnf5|dnf-automatic|yum|rpm)' 2>/dev/null || true)"
+            # Bewusst ohne 'rpm', damit lesende Monitoring-Abfragen (z. B. rpm -qa) nicht blockieren
+            raw_pids="$(pgrep -x '(dnf|dnf-3|dnf5|dnf-automatic|yum)' 2>/dev/null || true)"
             pids="$(format_pids "$raw_pids")"
             if [[ -n "$pids" ]]; then
                 reason="laufender Paketmanager-Prozess (PID ${pids})"
@@ -404,6 +429,59 @@ apt_pkg_available() {
     [[ "$policy" =~ Candidate:[[:space:]]+([^[:space:]]+) ]] && [[ "${BASH_REMATCH[1]}" != "(none)" ]]
 }
 
+# Rückgabewerte: 0 = bereits aktiv oder Fehler gewarnt, 2 = pro-CLI fehlt, 3 = frisch verknüpft
+try_attach_ubuntu_pro() {
+    local pro_bin=""
+    if command -v pro >/dev/null 2>&1; then
+        pro_bin="pro"
+    elif command -v ua >/dev/null 2>&1; then
+        pro_bin="ua"
+    else
+        return 2
+    fi
+
+    local pro_json
+    pro_json="$(LC_ALL=C "$pro_bin" status --format json 2>/dev/null || true)"
+    if [[ "$pro_json" =~ \"attached\":[[:space:]]*true ]]; then
+        log "Ubuntu Pro ist bereits verknüpft."
+        return 0
+    fi
+
+    log "Verknüpfe Ubuntu Pro..."
+    if "$pro_bin" attach "$UBUNTU_PRO_TOKEN" </dev/null; then
+        return 3
+    else
+        warn "'${pro_bin} attach' fehlgeschlagen (z. B. Token-Limit, Netzwerk oder Non-LTS) – fahre mit regulärem Update fort."
+        return 0
+    fi
+}
+
+fix_known_broken_apt_repos() {
+    [[ "${ID:-}" == "ubuntu" ]] || return 0
+
+    local f changed="false"
+    for f in /etc/apt/sources.list.d/*crowdsec*.list; do
+        [[ -f "$f" ]] || continue
+        if grep -qE 'packagecloud\.io/crowdsec/crowdsec/ubuntu/?[[:space:]]+resolute[[:space:]]+main' "$f"; then
+            log "Bekanntes 404-CrowdSec-Repo in ${f} erkannt – stelle auf 'any'-Repo um..."
+            mkdir -p /var/backups
+            cp -a "$f" "/var/backups/$(basename "$f").bak.$(date '+%Y%m%d-%H%M%S')"
+            sed -i -E 's|(packagecloud\.io/crowdsec/crowdsec/)ubuntu/?[[:space:]]+resolute[[:space:]]+main|\1any any main|g' "$f"
+            changed="true"
+        fi
+    done
+
+    if [[ "$changed" == "true" && ! -f /etc/apt/preferences.d/crowdsec ]]; then
+        log "Setze APT-Pinning für CrowdSec (/etc/apt/preferences.d/crowdsec) gegen Ubuntu ESM..."
+        mkdir -p /etc/apt/preferences.d
+        cat <<'EOF' > /etc/apt/preferences.d/crowdsec
+Package: crowdsec*
+Pin: origin "packagecloud.io"
+Pin-Priority: 900
+EOF
+    fi
+}
+
 # --- Ubuntu / Debian & Derivate ---
 setup_debian_ubuntu() {
     export DEBIAN_FRONTEND=noninteractive
@@ -416,22 +494,17 @@ setup_debian_ubuntu() {
         -o Dpkg::Options::=--force-confold
     )
 
+    local need_pro_install="false"
     if [[ "${ID:-}" == "ubuntu" && -n "$UBUNTU_PRO_TOKEN" ]]; then
-        if command -v pro >/dev/null 2>&1; then
-            local pro_json
-            pro_json="$(LC_ALL=C pro status --format json 2>/dev/null || true)"
-            if [[ "$pro_json" =~ \"attached\":[[:space:]]*true ]]; then
-                log "Ubuntu Pro ist bereits verknüpft."
-            else
-                log "Verknüpfe Ubuntu Pro..."
-                if ! pro attach "$UBUNTU_PRO_TOKEN" </dev/null; then
-                    warn "'pro attach' fehlgeschlagen (z. B. Token-Limit oder Non-LTS) – fahre mit regulärem Update fort."
-                fi
-            fi
-        else
-            log "Hinweis: 'pro'-CLI nicht gefunden – Ubuntu Pro wird übersprungen."
+        local pro_rc=0
+        try_attach_ubuntu_pro || pro_rc=$?
+        if (( pro_rc == 2 )); then
+            need_pro_install="true"
+            log "'pro'-CLI nicht gefunden – ubuntu-pro-client wird automatisch nachinstalliert."
         fi
     fi
+
+    fix_known_broken_apt_repos
 
     log "Aktualisiere Paketlisten & prüfe Paketstatus..."
     wait_for_apt
@@ -456,6 +529,17 @@ setup_debian_ubuntu() {
         fi
     done
 
+    if [[ "$need_pro_install" == "true" ]]; then
+        if apt_pkg_available ubuntu-pro-client; then
+            pkgs_to_install+=(ubuntu-pro-client)
+        elif apt_pkg_available ubuntu-advantage-tools; then
+            pkgs_to_install+=(ubuntu-advantage-tools)
+        else
+            warn "Weder ubuntu-pro-client noch ubuntu-advantage-tools in den Quellen gefunden – Ubuntu Pro wird übersprungen."
+            need_pro_install="false"
+        fi
+    fi
+
     for pkg in nala fastfetch; do
         if ! apt_pkg_installed "$pkg" && apt_pkg_available "$pkg"; then
             pkgs_to_install+=("$pkg")
@@ -463,8 +547,20 @@ setup_debian_ubuntu() {
     done
 
     if (( ${#pkgs_to_install[@]} > 0 )); then
-        log "Installiere fehlende Basis-/Komfort-Pakete: ${pkgs_to_install[*]}"
+        log "Installiere fehlende Pakete: ${pkgs_to_install[*]}"
         retry_cmd 3 5 apt-get "${apt_opts[@]}" install -y "${pkgs_to_install[@]}" </dev/null
+    fi
+
+    if [[ "$need_pro_install" == "true" ]]; then
+        local pro_rc=0
+        try_attach_ubuntu_pro || pro_rc=$?
+        if (( pro_rc == 3 )); then
+            log "Ubuntu Pro wurde verknüpft – aktualisiere Paketlisten für ESM-Quellen..."
+            wait_for_apt
+            retry_cmd 3 5 apt-get "${apt_opts[@]}" update </dev/null
+        elif (( pro_rc == 2 )); then
+            warn "'pro'-CLI auch nach Installation nicht im PATH gefunden."
+        fi
     fi
 
     log "Schreibe Konfiguration für unattended-upgrades..."
@@ -496,17 +592,29 @@ EOF
         local nala_help
         nala_help="$(LC_ALL=C NO_COLOR=1 COLUMNS=120 nala "$nala_upgrade_cmd" --help </dev/null 2>&1 || true)"
         local nala_opts=(-y)
-        if [[ "$nala_help" == *"--no-update"* ]]; then
+        if [[ "$nala_help" == *"--no-update"* || "$nala_help" == *"--[no-]update"* ]]; then
             nala_opts+=(--no-update)
         fi
         if [[ "$nala_help" == *"--option"* ]]; then
-            nala_opts+=(-o "Dpkg::Options::=--force-confdef" -o "Dpkg::Options::=--force-confold")
+            nala_opts+=(
+                -o "DPkg::Lock::Timeout=120"
+                -o "Dpkg::Options::=--force-confdef"
+                -o "Dpkg::Options::=--force-confold"
+            )
         fi
 
         nala "$nala_upgrade_cmd" "${nala_opts[@]}" </dev/null
 
         if LC_ALL=C NO_COLOR=1 nala autopurge --help </dev/null >/dev/null 2>&1; then
-            nala autopurge -y </dev/null
+            local nala_purge_help nala_purge_opts=(-y)
+            nala_purge_help="$(LC_ALL=C NO_COLOR=1 COLUMNS=120 nala autopurge --help </dev/null 2>&1 || true)"
+            if [[ "$nala_purge_help" == *"--no-update"* || "$nala_purge_help" == *"--[no-]update"* ]]; then
+                nala_purge_opts+=(--no-update)
+            fi
+            if [[ "$nala_purge_help" == *"--option"* ]]; then
+                nala_purge_opts+=(-o "DPkg::Lock::Timeout=120")
+            fi
+            nala autopurge "${nala_purge_opts[@]}" </dev/null
         else
             apt-get "${apt_opts[@]}" autoremove --purge -y </dev/null
         fi
@@ -546,7 +654,7 @@ set_dnf_ini_key() {
         return 0
     fi
     if [[ "$insert_if_missing" == "true" ]]; then
-        sed -i -E "/^\[commands\]/a ${key} = ${val}" "$cfg"
+        sed -i -E "/^\[commands\][[:space:]]*$/a ${key} = ${val}" "$cfg"
         return 0
     fi
     return 1
@@ -557,7 +665,7 @@ update_dnf_automatic_conf() {
     local reboot_mode="$2"
     local force_reboot_key="$3"
 
-    if ! grep -qE '^\[commands\]' "$cfg"; then
+    if ! grep -qE '^\[commands\][[:space:]]*$' "$cfg"; then
         printf '\n[commands]\n' >> "$cfg"
     fi
 
@@ -658,7 +766,7 @@ EOF
     fi
 
     mkdir -p "$cfg_dir"
-    if [[ ! -f "$cfg" ]] || ! cmp -s "$cfg" "$tmp"; then
+    if ! files_equal "$cfg" "$tmp"; then
         log "Setze dauerhafte systemd-journald-Limits (${JOURNAL_MAX_USE} / ${JOURNAL_RETENTION})..."
         install -m 0644 "$tmp" "$cfg"
         restore_selinux_context "$cfg"
@@ -677,7 +785,10 @@ EOF
 # --- Docker-Log-Rotation in /etc/docker/daemon.json ---
 configure_docker_logging() {
     [[ "$DOCKER_LOG_ROTATE" == "true" ]] || return 0
-    command -v dockerd >/dev/null 2>&1 || return 0
+
+    local dockerd_bin
+    dockerd_bin="$(command -v dockerd 2>/dev/null || true)"
+    [[ -n "$dockerd_bin" && "$dockerd_bin" != /snap/* ]] || return 0
 
     local cfg="/etc/docker/daemon.json"
     local tmp
@@ -783,17 +894,22 @@ PY
         return 0
     fi
 
-    if [[ ! -f "$cfg" ]] || ! cmp -s "$cfg" "$tmp"; then
+    if ! files_equal "$cfg" "$tmp"; then
         log "Konfiguriere Docker-Log-Rotation (${DOCKER_LOG_MAX_SIZE} x ${DOCKER_LOG_MAX_FILE}) in ${cfg}..."
+        local backup_file=""
         if [[ -f "$cfg" ]]; then
-            cp -a "$cfg" "${cfg}.bak.$(date '+%Y%m%d-%H%M%S')"
+            backup_file="${cfg}.bak.$(date '+%Y%m%d-%H%M%S')"
+            cp -a "$cfg" "$backup_file"
         fi
         install -m 0644 "$tmp" "$cfg"
         restore_selinux_context "$cfg"
 
         if [[ "$DOCKER_RESTART_ON_CHANGE" == "true" ]] && has_systemd && systemctl is-active --quiet docker; then
             log "Starte Docker-Daemon neu, um die neue Log-Rotation zu aktivieren..."
-            systemctl restart docker
+            if ! systemctl restart docker; then
+                warn "Docker-Neustart fehlgeschlagen!${backup_file:+ Backup liegt unter: ${backup_file}}"
+                return 1
+            fi
         else
             log "Hinweis: Docker-Daemon später einmal neu starten, damit die Log-Rotation greift."
         fi
