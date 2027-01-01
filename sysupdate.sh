@@ -254,8 +254,11 @@ detect_distro_family() {
             ;;
     esac
 
+    local id_like_tokens=()
+    read -r -a id_like_tokens <<< "$id_like_lower"
+
     local token
-    for token in $id_like_lower; do
+    for token in "${id_like_tokens[@]}"; do
         case "$token" in
             ubuntu|debian)
                 if command -v apt-get >/dev/null 2>&1; then
@@ -290,12 +293,14 @@ wait_for_apt() {
             fi
         fi
 
-        if command -v fuser >/dev/null 2>&1; then
+        if [[ "$busy" == "false" ]] && command -v fuser >/dev/null 2>&1; then
             if fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock \
                      /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1; then
                 busy="true"
             fi
-        elif command -v pgrep >/dev/null 2>&1; then
+        fi
+
+        if [[ "$busy" == "false" ]] && command -v pgrep >/dev/null 2>&1; then
             if pgrep -x '(apt|apt-get|dpkg|unattended-upgr|nala)' >/dev/null 2>&1; then
                 busy="true"
             fi
@@ -331,12 +336,14 @@ wait_for_dnf() {
             fi
         fi
 
-        if command -v fuser >/dev/null 2>&1; then
+        if [[ "$busy" == "false" ]] && command -v fuser >/dev/null 2>&1; then
             if fuser /var/lib/rpm/.rpm.lock /var/cache/dnf/metadata_lock.pid >/dev/null 2>&1; then
                 busy="true"
             fi
-        elif command -v pgrep >/dev/null 2>&1; then
-            if pgrep -x '(dnf|dnf5|yum|rpm)' >/dev/null 2>&1; then
+        fi
+
+        if [[ "$busy" == "false" ]] && command -v pgrep >/dev/null 2>&1; then
+            if pgrep -x '(dnf|dnf-3|dnf5|yum|rpm)' >/dev/null 2>&1; then
                 busy="true"
             fi
         fi
@@ -357,16 +364,16 @@ wait_for_dnf() {
     done
 }
 
-# --- Hilfsfunktionen für APT ---
+# --- Hilfsfunktionen für APT (immer mit LC_ALL=C gegen Locale-Probleme) ---
 apt_pkg_installed() {
     local status
-    status="$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true)"
+    status="$(LC_ALL=C dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true)"
     [[ "$status" == "install ok installed" ]]
 }
 
 apt_pkg_available() {
     local policy
-    policy="$(apt-cache policy "$1" 2>/dev/null || true)"
+    policy="$(LC_ALL=C apt-cache policy "$1" 2>/dev/null || true)"
     [[ "$policy" =~ Candidate:[[:space:]]+([^[:space:]]+) ]] && [[ "${BASH_REMATCH[1]}" != "(none)" ]]
 }
 
@@ -385,7 +392,7 @@ setup_debian_ubuntu() {
     if [[ "${ID:-}" == "ubuntu" && -n "$UBUNTU_PRO_TOKEN" ]]; then
         if command -v pro >/dev/null 2>&1; then
             local pro_json
-            pro_json="$(pro status --format json 2>/dev/null || true)"
+            pro_json="$(LC_ALL=C pro status --format json 2>/dev/null || true)"
             if [[ "$pro_json" =~ \"attached\":[[:space:]]*true ]]; then
                 log "Ubuntu Pro ist bereits verknüpft."
             else
@@ -402,7 +409,7 @@ setup_debian_ubuntu() {
     log "Aktualisiere Paketlisten & prüfe Paketstatus..."
     wait_for_apt
 
-    if [[ -n "$(dpkg --audit 2>/dev/null || true)" ]]; then
+    if [[ -n "$(LC_ALL=C dpkg --audit 2>/dev/null || true)" ]]; then
         log "Unvollständige Paketkonfiguration erkannt – führe 'dpkg --configure -a' aus..."
         dpkg --configure -a --force-confdef --force-confold </dev/null
     fi
@@ -411,11 +418,15 @@ setup_debian_ubuntu() {
 
     local pkgs_to_install=()
     local required_pkgs=(unattended-upgrades)
-    [[ "${ID:-}" == "ubuntu" ]] && required_pkgs+=(update-notifier-common)
+    if [[ "${ID:-}" == "ubuntu" ]]; then
+        required_pkgs+=(update-notifier-common)
+    fi
 
     local pkg
     for pkg in "${required_pkgs[@]}"; do
-        apt_pkg_installed "$pkg" || pkgs_to_install+=("$pkg")
+        if ! apt_pkg_installed "$pkg"; then
+            pkgs_to_install+=("$pkg")
+        fi
     done
 
     for pkg in nala fastfetch; do
@@ -451,20 +462,23 @@ EOF
     wait_for_apt
     if command -v nala >/dev/null 2>&1; then
         local nala_upgrade_cmd="upgrade"
-        if nala full-upgrade --help </dev/null >/dev/null 2>&1; then
+        if LC_ALL=C NO_COLOR=1 nala full-upgrade --help </dev/null >/dev/null 2>&1; then
             nala_upgrade_cmd="full-upgrade"
         fi
 
         local nala_help
-        nala_help="$(nala "$nala_upgrade_cmd" --help </dev/null 2>&1 || true)"
+        nala_help="$(LC_ALL=C NO_COLOR=1 COLUMNS=120 nala "$nala_upgrade_cmd" --help </dev/null 2>&1 || true)"
         local nala_opts=(-y)
         if [[ "$nala_help" == *"--no-update"* ]]; then
             nala_opts+=(--no-update)
         fi
+        if [[ "$nala_help" == *"--option"* ]]; then
+            nala_opts+=(-o "Dpkg::Options::=--force-confdef" -o "Dpkg::Options::=--force-confold")
+        fi
 
         nala "$nala_upgrade_cmd" "${nala_opts[@]}" </dev/null
 
-        if nala autopurge --help </dev/null >/dev/null 2>&1; then
+        if LC_ALL=C NO_COLOR=1 nala autopurge --help </dev/null >/dev/null 2>&1; then
             nala autopurge -y </dev/null
         else
             apt-get "${apt_opts[@]}" autoremove --purge -y </dev/null
@@ -486,8 +500,29 @@ EOF
 # --- Hilfsfunktionen für DNF ---
 is_dnf5() {
     local ver
-    ver="$(dnf --version 2>/dev/null || true)"
+    ver="$(LC_ALL=C dnf --version 2>/dev/null || true)"
     [[ "$ver" == *"dnf5"* ]]
+}
+
+set_dnf_ini_key() {
+    local cfg="$1"
+    local key="$2"
+    local val="$3"
+    local insert_if_missing="$4"
+
+    if grep -qE "^[[:space:]]*${key}[[:space:]]*=" "$cfg"; then
+        sed -i -E "s|^[[:space:]]*${key}[[:space:]]*=.*|${key} = ${val}|" "$cfg"
+        return 0
+    fi
+    if grep -qE "^[#;][[:space:]]*${key}[[:space:]]*=" "$cfg"; then
+        sed -i -E "0,/^[#;][[:space:]]*${key}[[:space:]]*=/s|^[#;][[:space:]]*${key}[[:space:]]*=.*|${key} = ${val}|" "$cfg"
+        return 0
+    fi
+    if [[ "$insert_if_missing" == "true" ]]; then
+        sed -i -E "/^\[commands\]/a ${key} = ${val}" "$cfg"
+        return 0
+    fi
+    return 1
 }
 
 update_dnf_automatic_conf() {
@@ -499,22 +534,13 @@ update_dnf_automatic_conf() {
         printf '\n[commands]\n' >> "$cfg"
     fi
 
-    if grep -qE '^[#;]?[[:space:]]*upgrade_type[[:space:]]*=' "$cfg"; then
-        sed -i -E 's/^[#;]?[[:space:]]*upgrade_type[[:space:]]*=.*/upgrade_type = security/' "$cfg"
-    else
-        sed -i -E '/^\[commands\]/a upgrade_type = security' "$cfg"
-    fi
+    set_dnf_ini_key "$cfg" "upgrade_type" "security" "true"
+    set_dnf_ini_key "$cfg" "apply_updates" "yes" "true"
 
-    if grep -qE '^[#;]?[[:space:]]*apply_updates[[:space:]]*=' "$cfg"; then
-        sed -i -E 's/^[#;]?[[:space:]]*apply_updates[[:space:]]*=.*/apply_updates = yes/' "$cfg"
-    else
-        sed -i -E '/^\[commands\]/a apply_updates = yes' "$cfg"
-    fi
-
-    if grep -qE '^[#;]?[[:space:]]*reboot[[:space:]]*=' "$cfg"; then
-        sed -i -E "s/^[#;]?[[:space:]]*reboot[[:space:]]*=.*/reboot = ${reboot_mode}/" "$cfg"
-    elif [[ "$force_reboot_key" == "true" ]]; then
-        sed -i -E "/^\[commands\]/a reboot = ${reboot_mode}" "$cfg"
+    if ! set_dnf_ini_key "$cfg" "reboot" "$reboot_mode" "$force_reboot_key"; then
+        if [[ "$reboot_mode" != "never" ]]; then
+            warn "Diese dnf-automatic-Version unterstützt keine 'reboot'-Option in ${cfg} – automatischer Neustart nicht aktiviert."
+        fi
     fi
 
     restore_selinux_context "$cfg"
@@ -523,10 +549,14 @@ update_dnf_automatic_conf() {
 # --- AlmaLinux / Rocky Linux / RHEL / CentOS / Oracle Linux / Fedora ---
 setup_dnf_distro() {
     local reboot_mode="never"
-    [[ "$AUTO_REBOOT" == "true" ]] && reboot_mode="when-needed"
+    if [[ "$AUTO_REBOOT" == "true" ]]; then
+        reboot_mode="when-needed"
+    fi
 
     local dnf5_mode="false"
-    is_dnf5 && dnf5_mode="true"
+    if is_dnf5; then
+        dnf5_mode="true"
+    fi
 
     wait_for_dnf
 
@@ -564,7 +594,9 @@ EOF
         else
             update_dnf_automatic_conf "$cfg" "$reboot_mode" "true"
         fi
-        has_systemd && systemctl enable --now dnf5-automatic.timer
+        if has_systemd; then
+            systemctl enable --now dnf5-automatic.timer
+        fi
     else
         log "Konfiguriere automatische Sicherheitsupdates (dnf-automatic)..."
         if [[ -f "$cfg" ]]; then
@@ -572,7 +604,9 @@ EOF
         else
             warn "${cfg} nicht gefunden – dnf-automatic konnte nicht konfiguriert werden."
         fi
-        has_systemd && systemctl enable --now dnf-automatic.timer
+        if has_systemd; then
+            systemctl enable --now dnf-automatic.timer
+        fi
     fi
 }
 
@@ -717,9 +751,16 @@ PY
         return 0
     fi
 
+    if [[ ! -s "$tmp" ]]; then
+        warn "Generierte Docker-Konfiguration war leer – ${cfg} bleibt unverändert."
+        return 0
+    fi
+
     if [[ ! -f "$cfg" ]] || ! cmp -s "$cfg" "$tmp"; then
         log "Konfiguriere Docker-Log-Rotation (${DOCKER_LOG_MAX_SIZE} x ${DOCKER_LOG_MAX_FILE}) in ${cfg}..."
-        [[ -f "$cfg" ]] && cp -a "$cfg" "${cfg}.bak.$(date '+%Y%m%d-%H%M%S')"
+        if [[ -f "$cfg" ]]; then
+            cp -a "$cfg" "${cfg}.bak.$(date '+%Y%m%d-%H%M%S')"
+        fi
         install -m 0644 "$tmp" "$cfg"
         restore_selinux_context "$cfg"
 
@@ -734,7 +775,25 @@ PY
     fi
 }
 
-# --- Reboot-Hinweis am Ende (inkl. RPM-Kernel-Fallback) ---
+# --- Reboot-Hinweis am Ende ---
+check_deb_kernel_reboot() {
+    local running_kernel link target latest_kernel
+    running_kernel="$(uname -r)"
+
+    for link in /boot/vmlinuz /vmlinuz; do
+        if [[ -L "$link" ]]; then
+            target="$(readlink -f "$link" 2>/dev/null || true)"
+            if [[ "$target" == */vmlinuz-* ]]; then
+                latest_kernel="${target##*/vmlinuz-}"
+                if [[ -n "$latest_kernel" && "$latest_kernel" != "$running_kernel" ]]; then
+                    log "Hinweis: Ein System-Neustart ist erforderlich (laufender Kernel: ${running_kernel}, neuester Kernel: ${latest_kernel})."
+                fi
+                return 0
+            fi
+        fi
+    done
+}
+
 check_rpm_kernel_reboot() {
     command -v rpm >/dev/null 2>&1 || return 0
 
@@ -755,7 +814,7 @@ check_rpm_kernel_reboot() {
     [[ -n "$pkg_name" ]] || return 0
 
     local latest_kernel
-    latest_kernel="$(rpm -q --qf '%{INSTALLTIME} %{VERSION}-%{RELEASE}.%{ARCH}\n' "$pkg_name" | sort -n | tail -n 1 | awk '{print $2}')"
+    latest_kernel="$(LC_ALL=C rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' "$pkg_name" 2>/dev/null | sort -V | tail -n 1 || true)"
     if [[ -n "$latest_kernel" && "$latest_kernel" != "$running_kernel" ]]; then
         log "Hinweis: Ein System-Neustart ist erforderlich (laufender Kernel: ${running_kernel}, neuester Kernel: ${latest_kernel})."
     fi
@@ -767,6 +826,8 @@ check_reboot_required() {
         if [[ -r /var/run/reboot-required.pkgs ]]; then
             sed 's/^/  - /' /var/run/reboot-required.pkgs
         fi
+    elif [[ "$DISTRO_FAMILY" == "apt" ]]; then
+        check_deb_kernel_reboot
     elif command -v dnf >/dev/null 2>&1 && is_dnf5; then
         local rc=0
         dnf needs-restarting -r </dev/null >/dev/null 2>&1 || rc=$?
